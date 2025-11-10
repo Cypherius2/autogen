@@ -1,0 +1,9 @@
+{
+  "name": "autotrend-functions",
+  "version": "1.0.0",
+  "description": "Netlify functions for AutoTrend AI Agent",
+  "main": "api.js",
+  "dependencies": {
+    "axios": "^1.4.0"
+  }
+}

@@ -1,0 +1,633 @@
+Below is a ready-to-import, full end-to-end n8n workflow JSON that implements the AutoTrend AI pipeline you requested: fetch trending AI news → generate scripts → TTS → fetch visuals → assemble video (FFmpeg) → upload to YouTube (Shorts) + Twitter/X + Medium → log to Google Sheets → simple branching (skip old articles).
+
+Important setup notes (read before import):
+
+Replace all {{$env.VAR_NAME}} with environment variables or create n8n credentials as indicated.
+
+FFmpeg must be installed on the n8n host (system path available to the Execute Command node).
+
+Provide valid API keys / credentials for: NewsAPI, OpenAI, ElevenLabs, Pexels, YouTube, Twitter, Medium/Substack (or use an HTTP node with their API), Google Sheets.
+
+Test the workflow in manual mode first with one article before scheduling.
+
+Timezone is set to Africa/Mbabane.
+
+Import this JSON in n8n: Workflows → Import from File/Clipboard → paste JSON.
+
+{
+  "name": "AutoTrendAI_Full_Pipeline",
+  "active": true,
+  "nodes": [
+    {
+      "parameters": {
+        "cronExpression": "0 */6 * * *",
+        "options": {}
+      },
+      "name": "Trigger - Every 6h",
+      "type": "n8n-nodes-base.cron",
+      "typeVersion": 1,
+      "position": [
+        200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "GET",
+        "url": "https://newsapi.org/v2/everything",
+        "queryParametersUi": {
+          "parameter": [
+            {
+              "name": "q",
+              "value": "artificial intelligence OR AI tools OR machine learning models OR GPT OR Gemini"
+            },
+            {
+              "name": "sortBy",
+              "value": "publishedAt"
+            },
+            {
+              "name": "pageSize",
+              "value": "6"
+            },
+            {
+              "name": "language",
+              "value": "en"
+            },
+            {
+              "name": "apiKey",
+              "value": "={{$env.NEWSAPI_KEY}}"
+            }
+          ]
+        },
+        "options": {
+          "headers": {
+            "Accept": "application/json"
+          }
+        }
+      },
+      "name": "Fetch Trending AI News (NewsAPI)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        420,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "const articles = $json[\"articles\"] || [];\n// Map articles into items for batching\nreturn articles.map(a => ({ json: a }));"
+      },
+      "name": "Map Articles -> Items",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        660,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": 1
+      },
+      "name": "Split In Batches (per article)",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 1,
+      "position": [
+        900,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [],
+          "number": [],
+          "string": [
+            {
+              "value1": "={{ Math.abs(new Date($json[\"publishedAt\"]) - new Date()) / 36e5 }}",
+              "operation": "smallerEqual",
+              "value2": "48"
+            }
+          ]
+        }
+      },
+      "name": "IF - Published < 48h?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "model": "gpt-5-turbo",
+        "temperature": 0.6,
+        "maxTokens": 450,
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a concise scriptwriter for a faceless YouTube Shorts channel about AI news. Produce a 55-65 second script with a strong hook (first 3 seconds), 3 short info lines, and a CTA encouraging viewers to follow and click the link in the description. Also provide an SEO-friendly title (<=70 chars) and an array of 6 hashtags."
+          },
+          {
+            "role": "user",
+            "content": "Article title: {{$json[\"title\"]}}\\nArticle description: {{$json[\"description\"] || ''}}\\nArticle url: {{$json[\"url\"]}}\\nWrite the script, title, and hashtags in JSON with keys: script, title, hashtags."
+          }
+        ]
+      },
+      "name": "Generate Script & Metadata (OpenAI)",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        120
+      ],
+      "credentials": {
+        "openAiApi": {
+          "id": "OpenAI Credential",
+          "name": "OpenAI"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "/* parse the ChatCompletion output into json */\nconst raw = $node[\"Generate Script & Metadata (OpenAI)\"].json.choices?.[0]?.message?.content || $node[\"Generate Script & Metadata (OpenAI)\"].json; \nlet parsed = {};\ntry { parsed = JSON.parse(raw); } catch (e) {\n  // fallback: try to find JSON in text\n  const match = raw.match(/\\{[\\s\\S]*\\}/);\n  if (match) parsed = JSON.parse(match[0]);\n  else parsed = { script: raw, title: '', hashtags: [] };\n}\nreturn [{ json: parsed }];"
+      },
+      "name": "Parse OpenAI Output",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        1640,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "POST",
+        "url": "https://api.elevenlabs.io/v1/text-to-speech/{{$env.ELEVEN_VOICE_ID}}/stream",
+        "jsonParameters": true,
+        "options": {
+          "headers": {
+            "xi-api-key": "={{$env.ELEVEN_API_KEY}}",
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+          },
+          "body": {
+            "text": "={{$node[\"Parse OpenAI Output\"].json.script}}",
+            "voice_settings": {
+              "stability": 0.65,
+              "similarity_boost": 0.65
+            }
+          }
+        },
+        "responseFormat": "file"
+      },
+      "name": "Generate TTS (ElevenLabs)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        1880,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "GET",
+        "url": "https://api.pexels.com/videos/search",
+        "queryParametersUi": {
+          "parameter": [
+            {
+              "name": "query",
+              "value": "={{$json[\"title\"] || $json[\"description\"] || ($json[\"keywords\"] || 'ai technology')}}"
+            },
+            {
+              "name": "per_page",
+              "value": "3"
+            }
+          ]
+        },
+        "options": {
+          "headers": {
+            "Authorization": "={{$env.PEXELS_API_KEY}}",
+            "Accept": "application/json"
+          }
+        }
+      },
+      "name": "Fetch Background Clips (Pexels)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        1880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "/* Build CLI script that will download audio + clip and run ffmpeg to produce a 60s short. */\nconst tmp = '/tmp/autotrend';\nconst audioFile = tmp + '/voice.mp3';\nconst clipFile = tmp + '/clip.mp4';\nconst outFile = tmp + '/final_video.mp4';\nconst audioUrl = $node[\"Generate TTS (ElevenLabs)\"].binary?.data?.file?.path || null;\nconst clipUrl = $node[\"Fetch Background Clips (Pexels)\"].json?.videos?.[0]?.video_files?.[0]?.link || $node[\"Fetch Background Clips (Pexels)\"].json?.videos?.[0]?.url || null;\n\nlet script = 'mkdir -p ' + tmp + '\\n';\nif(clipUrl) script += `curl -s -L \"${clipUrl}\" -o ${clipFile} || true\\n`;\nif(audioUrl) script += `curl -s -L \"${audioUrl}\" -o ${audioFile} || true\\n`;\n// ffmpeg command: loop clip or extend, overlay captions placeholder\nscript += `ffmpeg -y -i ${clipFile} -i ${audioFile} -filter_complex \\\"[0:v]scale=1280:720,setsar=1,setpts=PTS-STARTPTS,trim=duration=60[v];[1:a]adelay=0|0,apad[a]\\\" -map \\\"[v]\\\" -map \\\"[a]\\\" -shortest ${outFile} \\n`;\n// Output variables\nreturn [{ json: { command: script, outFile } }];"
+      },
+      "name": "Build FFmpeg Command",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        2120,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "command": "bash -lc \"{{ $json.command }}\"",
+        "options": {}
+      },
+      "name": "Execute FFmpeg (Create Video)",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        2360,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "filePath": "={{ $json.outFile }}",
+        "options": {}
+      },
+      "name": "Read Video File",
+      "type": "n8n-nodes-base.readBinaryFile",
+      "typeVersion": 1,
+      "position": [
+        2600,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "upload",
+        "resource": "video",
+        "title": "={{$node[\"Parse OpenAI Output\"].json.title || $json.title || 'AI News Short'}}",
+        "description": "={{ 'AutoTrend AI — Top AI news. Original article: ' + ($json.url || $node[\"Fetch Trending AI News (NewsAPI)\"].json.url) + '\\n\\nRead more: ' + ($json.url || '') + '\\n\\nSupport: ' + ($env.AFFILIATE_LINK || '') }}",
+        "tags": "={{ $node[\"Parse OpenAI Output\"].json.hashtags ? $node[\"Parse OpenAI Output\"].json.hashtags.join(',') : '' }}",
+        "privacyStatus": "public"
+      },
+      "name": "Upload to YouTube (Short)",
+      "type": "n8n-nodes-base.youtube",
+      "typeVersion": 1,
+      "position": [
+        2840,
+        220
+      ],
+      "credentials": {
+        "youtubeOAuth2Api": {
+          "id": "YouTube Credential",
+          "name": "YouTube"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "resource": "tweet",
+        "text": "={{$node[\"Parse OpenAI Output\"].json.title + '\\n' + ($json.url || $node[\"Fetch Trending AI News (NewsAPI)\"].json.url) + '\\n' + ($node[\"Parse OpenAI Output\"].json.hashtags ? $node[\"Parse OpenAI Output\"].json.hashtags.join(' ') : '') }}",
+        "additionalFields": {}
+      },
+      "name": "Post Tweet / X",
+      "type": "n8n-nodes-base.twitter",
+      "typeVersion": 1,
+      "position": [
+        3080,
+        220
+      ],
+      "credentials": {
+        "twitterApi": {
+          "id": "Twitter Credential",
+          "name": "Twitter"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "requestMethod": "POST",
+        "url": "https://api.medium.com/v1/users/{{ $env.MEDIUM_USER_ID }}/posts",
+        "jsonParameters": true,
+        "options": {
+          "headers": {
+            "Authorization": "Bearer {{$env.MEDIUM_TOKEN}}",
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+          },
+          "body": {
+            "title": "={{$node[\"Parse OpenAI Output\"].json.title || $json.title}}",
+            "contentFormat": "html",
+            "content": "<h3>Summary</h3><p>{{ $node[\"Parse OpenAI Output\"].json.script }}</p><p>Original article: {{$json.url}}</p><p>Support: {{$env.AFFILIATE_LINK}}</p>",
+            "publishStatus": "public",
+            "tags": "={{$node[\"Parse OpenAI Output\"].json.hashtags ? $node[\"Parse OpenAI Output\"].json.hashtags.join(',') : ''}}"
+          }
+        }
+      },
+      "name": "Publish to Medium",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        3320,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "sheetId": "={{$env.GSHEET_SPREADSHEET_ID}}",
+        "range": "Sheet1",
+        "valueInputMode": "USER_ENTERED",
+        "options": {},
+        "data": "=;={{ [ [ new Date().toISOString(), $json.title || $node[\"Fetch Trending AI News (NewsAPI)\"].json.title, $json.url || $node[\"Fetch Trending AI News (NewsAPI)\"].json.url, $node[\"Parse OpenAI Output\"].json.hashtags ? $node[\"Parse OpenAI Output\"].json.hashtags.join('|') : '', 'uploaded' ] ] }}"
+      },
+      "name": "Log to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 1,
+      "position": [
+        3560,
+        220
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "Google Sheets Credential",
+          "name": "Google Sheets"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "continue": true
+      },
+      "name": "Continue Batch",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        3800,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "return items;"
+      },
+      "name": "End Batch (Pass-through)",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        4000,
+        220
+      ]
+    }
+  ],
+  "connections": {
+    "Trigger - Every 6h": {
+      "main": [
+        [
+          {
+            "node": "Fetch Trending AI News (NewsAPI)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Trending AI News (NewsAPI)": {
+      "main": [
+        [
+          {
+            "node": "Map Articles -> Items",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Map Articles -> Items": {
+      "main": [
+        [
+          {
+            "node": "Split In Batches (per article)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split In Batches (per article)": {
+      "main": [
+        [
+          {
+            "node": "IF - Published < 48h?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "IF - Published < 48h?": {
+      "main": [
+        [
+          {
+            "node": "Generate Script & Metadata (OpenAI)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Continue Batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Script & Metadata (OpenAI)": {
+      "main": [
+        [
+          {
+            "node": "Parse OpenAI Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse OpenAI Output": {
+      "main": [
+        [
+          {
+            "node": "Generate TTS (ElevenLabs)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Fetch Background Clips (Pexels)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate TTS (ElevenLabs)": {
+      "main": [
+        [
+          {
+            "node": "Build FFmpeg Command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Background Clips (Pexels)": {
+      "main": [
+        [
+          {
+            "node": "Build FFmpeg Command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build FFmpeg Command": {
+      "main": [
+        [
+          {
+            "node": "Execute FFmpeg (Create Video)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute FFmpeg (Create Video)": {
+      "main": [
+        [
+          {
+            "node": "Read Video File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Video File": {
+      "main": [
+        [
+          {
+            "node": "Upload to YouTube (Short)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Post Tweet / X",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Publish to Medium",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log to Google Sheets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload to YouTube (Short)": {
+      "main": [
+        [
+          {
+            "node": "End Batch (Pass-through)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Tweet / X": {
+      "main": [
+        [
+          {
+            "node": "End Batch (Pass-through)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Publish to Medium": {
+      "main": [
+        [
+          {
+            "node": "End Batch (Pass-through)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Google Sheets": {
+      "main": [
+        [
+          {
+            "node": "End Batch (Pass-through)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Continue Batch": {
+      "main": [
+        [
+          {
+            "node": "End Batch (Pass-through)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "timezone": "Africa/Mbabane"
+  }
+}
+
+Quick explanation of branching & logic included
+
+IF - Published < 48h? — skips articles older than 48 hours to focus on fresh, trending content.
+
+Split In Batches — processes each NewsAPI article as its own sub-run (keeps memory down).
+
+OpenAI — generates script, title and hashtags in JSON form for easy parsing.
+
+ElevenLabs — produces voice audio (response saved as file to be downloaded by FFmpeg step).
+
+Pexels — fetches background clips for b-roll; first clip used by FFmpeg command.
+
+FFmpeg — downloads assets and generates a single 60s Short (command built in a Function node and run by Execute Command).
+
+Upload nodes — YouTube (native node), Twitter/X (native node), Medium (HTTP node). All publish content and include affiliate/support link from ENV.
+
+Logging — row appended to Google Sheets with timestamp, title, url, hashtags and status.
+
+Next recommended actions (do these immediately)
+
+Create environment variables in your n8n instance for:
+
+NEWSAPI_KEY, OPENAI_API_KEY (or save as n8n OpenAI credential), ELEVEN_API_KEY, ELEVEN_VOICE_ID, PEXELS_API_KEY, YOUTUBE_CREDENTIALS (via credential manager), TWITTER_CREDENTIALS, MEDIUM_TOKEN, GSHEET_SPREADSHEET_ID, AFFILIATE_LINK.
+
+Ensure the host running n8n has ffmpeg and curl installed and that n8n has permission to write to /tmp/ (or adjust the temporary path in the Build FFmpeg Command node).
+
+Run a manual test: set Trigger node to manual, run one batch, inspect each node output and the produced video file in /tmp/autotrend/final_video.mp4.
+
+Adjust prompt in the OpenAI node to match your channel voice and add localization options if needed.
+
+Add error handling nodes (e.g., Catch/Error workflow) and rate limit management for APIs.
